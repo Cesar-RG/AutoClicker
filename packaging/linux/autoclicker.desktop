@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AutoClicker
+Comment=Automatic mouse clicks at the rate you choose
+Comment[es]=Clics automáticos a la frecuencia que elijas
+Exec=autoclicker
+Icon=autoclicker
+Terminal=false
+Categories=Utility;Qt;
+Keywords=click;clicker;mouse;
+Keywords[es]=clic;clics;mouse;ratón;
+StartupWMClass=AutoClicker

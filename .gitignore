@@ -28,3 +28,9 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+# makepkg
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.tar.gz
+packaging/arch/*.pkg.tar.*
