@@ -1,4 +1,4 @@
-"""AutoClicker Multiplataforma — punto de entrada.
+"""AutoClicker: punto de entrada.
 
 Ejecutar con: python autoclicker.py
 O mediante el script instalado: autoclicker
