@@ -22,8 +22,7 @@ checkdepends=(
   'python-pytest-qt'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Se rellena con updpkgsums cuando el tag ya esta publicado
-sha256sums=('PENDIENTE')
+sha256sums=('3d56d936e8e99484aebfff41af5e1600289f0adfc6f8b2d1aa0d0ee4877d7d0a')
 
 build() {
   cd "AutoClicker-$pkgver"
