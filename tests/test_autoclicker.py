@@ -1,257 +1,288 @@
-"""Tests para AutoClicker."""
+"""Tests unitarios de AutoClicker."""
 
 from __future__ import annotations
 
+import logging
 import sys
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-# ---------------------------------------------------------------------------
-# Mock de pyautogui ANTES de importar el módulo (evita dependencia de tkinter)
-# ---------------------------------------------------------------------------
-_mock_pyautogui = MagicMock()
-_mock_pyautogui.FAILSAFE = True
-_mock_pyautogui.position.return_value = MagicMock(x=100, y=100)
-sys.modules["pyautogui"] = _mock_pyautogui
+import pytest
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtTest import QTest
 
-import pytest  # noqa: E402
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtGui import QKeyEvent  # noqa: E402
-
-from autoclicker.config import STYLESHEET, SYSTEM, USE_GLOBAL_HOTKEYS  # noqa: E402
-from autoclicker.thread import ClickThread  # noqa: E402
-from autoclicker.window import AutoclickerWindow  # noqa: E402
+from autoclicker import config, thread, window
+from autoclicker.hotkeys import GlobalHotkeys
+from autoclicker.thread import ClickThread
 
 
 class TestClickThread:
     """Pruebas del hilo de clics."""
 
-    def test_initial_state(self) -> None:
-        thread = ClickThread()
-        assert thread.isInterruptionRequested() is False
-        assert thread.interval == 1.0
+    @pytest.mark.parametrize("cps", [5, 10, 20])
+    def test_frecuencia_real(self, qtbot, clic, cps) -> None:  # noqa: ANN001
+        """La frecuencia real es la pedida, aunque cada clic tarde un poco."""
+        clic.side_effect = lambda: time.sleep(0.01)
+        hilo = ClickThread(1 / cps)
+        inicio = time.perf_counter()
+        hilo.start()
+        time.sleep(2)
+        hilo.stop()
+        assert hilo.wait(2000)
+        real = hilo.clicks / (time.perf_counter() - inicio)
+        assert real == pytest.approx(cps, rel=0.15)
 
-    def test_set_interval(self) -> None:
-        thread = ClickThread()
-        thread.set_interval(0.5)
-        assert thread.interval == 0.5
+    def test_stop_interrumpe_la_espera(self, qtbot, clic) -> None:  # noqa: ANN001
+        """Detener no espera a que acabe el intervalo entre clics."""
+        hilo = ClickThread(10)
+        with qtbot.waitSignal(hilo.clicks_updated, timeout=2000):
+            hilo.start()
+        inicio = time.perf_counter()
+        hilo.stop()
+        assert hilo.wait(2000)
+        assert time.perf_counter() - inicio < 0.5
 
-    def test_run_stops_on_interruption(self, qtbot) -> None:  # noqa: ANN001
-        """El hilo debe detenerse al llamar requestInterruption."""
-        thread = ClickThread()
-        thread.set_interval(0.01)
-        thread.start()
-        qtbot.wait(100)
-        thread.requestInterruption()
-        thread.wait(2000)
-        assert not thread.isRunning()
-
-    def test_run_emits_signal(self, qtbot) -> None:  # noqa: ANN001
-        """Verifica que el hilo emite clicks_updated."""
-        thread = ClickThread()
-        thread.set_interval(0.01)
-        signals_received: list[int] = []
-
-        thread.clicks_updated.connect(lambda c: signals_received.append(c))
-        with qtbot.wait_signal(thread.clicks_updated, timeout=1000):
-            thread.start()
-
-        thread.requestInterruption()
-        thread.wait(2000)
-
-        assert len(signals_received) > 0
-        assert signals_received == sorted(signals_received)
-
-    def test_exception_handling(self, qtbot) -> None:  # noqa: ANN001
-        """Un error en pyautogui no debe crashear el hilo."""
-        _mock_pyautogui.click.side_effect = RuntimeError("Fallo simulado")
-
-        thread = ClickThread()
-        thread.set_interval(0.01)
-        thread.start()
-        qtbot.wait(100)
-        thread.wait(2000)
-
-        assert not thread.isRunning()
-
-        # Limpiar side_effect
-        _mock_pyautogui.click.side_effect = None
+    def test_un_error_termina_el_hilo_y_avisa(self, qtbot, clic) -> None:  # noqa: ANN001
+        clic.side_effect = RuntimeError("Fallo simulado")
+        hilo = ClickThread(0.01)
+        with qtbot.waitSignal(hilo.failed, timeout=2000) as aviso:
+            hilo.start()
+        assert aviso.args == ["Fallo simulado"]
+        assert hilo.wait(2000)
 
 
-class TestStylesheet:
-    """Validación del stylesheet."""
-
-    def test_stylesheet_is_string(self) -> None:
-        assert isinstance(STYLESHEET, str)
-
-    def test_stylesheet_contains_key_selectors(self) -> None:
-        for selector in ("QMainWindow", "QPushButton", "QSpinBox"):
-            assert selector in STYLESHEET, f"Falta selector {selector}"
-
-
-class TestSystemDetection:
-    """Verifica que la detección de SO funciona."""
-
-    def test_system_is_string(self) -> None:
-        assert isinstance(SYSTEM, str)
-        assert len(SYSTEM) > 0
-
-
-class TestAutoclickerWindow:
+class TestVentana:
     """Pruebas de la ventana principal."""
 
-    def test_initial_state(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+    def test_estado_inicial(self, ventana) -> None:  # noqa: ANN001
+        assert ventana.clicking is False
+        assert ventana.start_btn.isEnabled()
+        assert not ventana.stop_btn.isEnabled()
+        assert ventana.status_label.text() == "Listo"
 
-        assert window.clicking is False
-        assert window.start_btn.isEnabled()
-        assert not window.stop_btn.isEnabled()
-        assert window.status_label.text() == "Listo"
+    def test_iniciar_y_detener(self, qtbot, ventana) -> None:  # noqa: ANN001
+        ventana.cps_spin.setValue(20)
+        ventana.start_clicking()
+        hilo = ventana.click_thread
+        assert ventana.clicking is True
+        assert hilo.interval == 1 / 20
+        assert not ventana.start_btn.isEnabled()
+        assert ventana.stop_btn.isEnabled()
+        qtbot.waitUntil(lambda: ventana.clicks_label.text() == "3", timeout=3000)
 
-    def test_start_clicking(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+        ventana.stop_clicking()
+        assert ventana.clicking is False
+        assert hilo.isFinished()
+        assert ventana.start_btn.isEnabled()
+        assert not ventana.stop_btn.isEnabled()
+        assert ventana.status_label.text() == "Detenido"
+        assert ventana.clicks_label.text() == str(hilo.clicks)
 
-        window.cps_spin.setValue(2)
-        window.start_clicking()
+    def test_iniciar_dos_veces_no_crea_otro_hilo(self, ventana) -> None:  # noqa: ANN001
+        ventana.start_clicking()
+        hilo = ventana.click_thread
+        ventana.start_clicking()
+        assert ventana.click_thread is hilo
+        ventana.stop_clicking()
 
-        assert window.clicking is True
-        assert not window.start_btn.isEnabled()
-        assert window.stop_btn.isEnabled()
-        assert window.click_thread is not None
-        assert window.click_thread.interval == 0.5  # 1 / 2 CPS
+    def test_detener_e_iniciar_muy_seguido(self, qtbot, ventana) -> None:  # noqa: ANN001
+        """Los avisos en cola del hilo viejo no afectan al nuevo.
 
-        window.stop_clicking()
+        Antes la ventana se daba por detenida mientras seguia haciendo clics, y
+        volver a iniciar abortaba el programa.
+        """
+        ventana.start_clicking()
 
-    def test_start_clicking_idempotent(self, qtbot) -> None:  # noqa: ANN001
-        """start_clicking no debe hacer nada si ya esta cliqueando."""
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+        def pulsar_hotkeys() -> None:
+            for _ in range(20):
+                ventana.hotkey_stop.emit()
+                ventana.hotkey_start.emit()
 
-        window.start_clicking()
-        first_thread = window.click_thread
-        window.start_clicking()
+        teclado = threading.Thread(target=pulsar_hotkeys)
+        teclado.start()
+        qtbot.wait(500)
+        teclado.join()
 
-        assert window.click_thread is first_thread
+        assert ventana.clicking is True
+        assert ventana.click_thread.isRunning()
+        assert ventana.stop_btn.isEnabled()
+        assert ventana.status_label.text() == "Haciendo clic"
+        ventana.stop_clicking()
 
-        window.stop_clicking()
+    def test_ignora_avisos_de_un_hilo_ya_detenido(self, qtbot, ventana) -> None:  # noqa: ANN001
+        """Un error tardio del hilo viejo no detiene al nuevo."""
+        ventana.start_clicking()
+        viejo = ventana.click_thread
+        # Emitido desde otro hilo, el aviso queda en cola hasta qtbot.wait()
+        otro = threading.Thread(target=lambda: viejo.failed.emit("error tardio"))
+        otro.start()
+        otro.join()
+        ventana.stop_clicking()
+        ventana.start_clicking()
+        qtbot.wait(100)
+        assert ventana.clicking is True
+        assert ventana.status_label.text() == "Haciendo clic"
+        ventana.stop_clicking()
 
-    def test_stop_clicking(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+    def test_cambiar_cps_en_marcha(self, ventana) -> None:  # noqa: ANN001
+        ventana.start_clicking()
+        ventana.cps_slider.setValue(10)
+        assert ventana.cps_spin.value() == 10
+        assert ventana.click_thread.interval == 0.1
+        assert "10 por segundo" in ventana.detail_label.text()
+        ventana.stop_clicking()
 
-        window.start_clicking()
-        window.stop_clicking()
+    def test_error_al_hacer_clic(self, qtbot, ventana, clic) -> None:  # noqa: ANN001
+        clic.side_effect = RuntimeError("Fallo simulado")
+        ventana.start_clicking()
+        qtbot.waitUntil(lambda: not ventana.clicking, timeout=3000)
+        assert ventana.status_label.text() == "No se pudo hacer clic"
+        assert ventana.detail_label.text() == "Fallo simulado"
+        assert ventana.start_btn.isEnabled()
 
-        assert window.clicking is False
-        assert window.start_btn.isEnabled()
-        assert not window.stop_btn.isEnabled()
-        assert not window.click_thread.isRunning()
+    def test_cerrar_detiene_y_guarda(self, ventana, settings) -> None:  # noqa: ANN001
+        ventana.cps_spin.setValue(7)
+        ventana.start_clicking()
+        hilo = ventana.click_thread
+        assert ventana.close()
+        assert ventana.clicking is False
+        assert hilo.isFinished()
+        assert int(settings.value("cps")) == 7
 
-    def test_emergency_stop(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+    def test_recuerda_el_cps(self, crear_ventana) -> None:  # noqa: ANN001
+        primera = crear_ventana()
+        primera.cps_spin.setValue(15)
+        primera.close()
+        assert crear_ventana().cps_spin.value() == 15
 
-        window.start_clicking()
-        window.emergency_stop()
+    def test_cps_guardado_no_valido(self, crear_ventana, settings) -> None:  # noqa: ANN001
+        settings.setValue("cps", "abc")
+        assert crear_ventana().cps_spin.value() == config.CPS_DEFAULT
 
-        assert window.clicking is False
-        assert window.status_label.text() == "Emergencia"
 
-    def test_cps_changes_interval(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+class TestCuentaAtras:
+    """El boton Iniciar da tiempo a mover el mouse."""
 
-        window.cps_spin.setValue(10)
-        window.start_clicking()
+    def test_empieza_al_terminar(self, qtbot, ventana, clic) -> None:  # noqa: ANN001
+        ventana._cuenta_timer.setInterval(20)
+        ventana.start_btn.click()
+        assert ventana.status_label.text() == "Empieza en 3"
+        assert ventana.clicking is False
+        clic.assert_not_called()
+        qtbot.waitUntil(lambda: ventana.clicking, timeout=3000)
+        ventana.stop_clicking()
 
-        assert window.click_thread.interval == 0.1  # 1 / 10 CPS
+    def test_se_puede_cancelar(self, qtbot, ventana, clic) -> None:  # noqa: ANN001
+        ventana._cuenta_timer.setInterval(20)
+        ventana.start_btn.click()
+        ventana.stop_btn.click()
+        qtbot.wait(150)
+        assert ventana.clicking is False
+        assert ventana.status_label.text() == "Detenido"
+        clic.assert_not_called()
 
-        window.stop_clicking()
 
-    def test_update_clicks(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+class TestHotkeys:
+    """Hotkeys de ventana y globales."""
 
-        window._actualizar_contador(42)
-        assert window.clicks_label.text() == "Clics: 42"
-        assert window.total_clicks == 42
+    def test_de_ventana(self, ventana) -> None:  # noqa: ANN001
+        QTest.keyClick(ventana.cps_spin, Qt.Key.Key_F6)
+        assert ventana.clicking is True
+        QTest.keyClick(ventana.cps_spin, Qt.Key.Key_F2)
+        assert ventana.clicking is False
+        ventana.start_clicking()
+        QTest.keyClick(ventana, Qt.Key.Key_Escape)
+        assert ventana.clicking is False
+        assert ventana.status_label.text() == "Parada de emergencia"
 
-    @pytest.mark.skipif(
-        USE_GLOBAL_HOTKEYS,
-        reason="keyPressEvent no procesa hotkeys en Windows (usa signals globales)",
+    def test_detener_en_reposo_no_hace_nada(self, ventana) -> None:  # noqa: ANN001
+        """F2 y Esc se usan en otros programas: no deben cambiar el estado."""
+        ventana.hotkey_stop.emit()
+        ventana.hotkey_emergency.emit()
+        assert ventana.status_label.text() == "Listo"
+
+    def test_globales_llaman_a_su_accion(self) -> None:
+        # Un signal.emit() puede devolver False, y eso apagaria el listener
+        accion = MagicMock(return_value=False)
+        hotkeys = GlobalHotkeys({"f6": accion})
+        assert hotkeys._on_press(SimpleNamespace(name="f6")) is None
+        hotkeys._on_press(SimpleNamespace(name="f7"))
+        hotkeys._on_press(SimpleNamespace(char="a"))  # Las letras no tienen nombre
+        hotkeys._on_press(None)
+        accion.assert_called_once_with()
+
+    def test_si_fallan_se_usan_las_de_ventana(
+        self,
+        crear_ventana,  # noqa: ANN001
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(window, "USE_GLOBAL_HOTKEYS", True)
+        monkeypatch.setattr(GlobalHotkeys, "start", lambda self: False)
+        ventana = crear_ventana()
+        QTest.keyClick(ventana, Qt.Key.Key_F6)
+        assert ventana.clicking is True
+        ventana.stop_clicking()
+
+
+class TestFailsafe:
+    """Parada al llevar el mouse a una esquina."""
+
+    def test_detiene_los_clics(self, qtbot, ventana, monkeypatch) -> None:  # noqa: ANN001
+        ventana.start_clicking()
+        esquina = ventana.screen().geometry().topLeft()
+        monkeypatch.setattr(window, "posicion_mouse", lambda: esquina)
+        qtbot.waitUntil(lambda: not ventana.clicking, timeout=2000)
+        assert ventana.status_label.text() == "Parada de emergencia"
+        assert "esquina" in ventana.detail_label.text()
+
+    @pytest.mark.parametrize(
+        ("x", "y", "esperado"),
+        [
+            (0, 0, True),
+            (3839, 0, True),
+            (0, 1079, True),
+            (3839, 1079, True),
+            (1919, 0, False),  # Esquinas entre los dos monitores
+            (1920, 1079, False),
+            (960, 0, False),
+            (500, 500, False),
+        ],
     )
-    def test_keypress_f1_starts(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+    def test_esquinas_con_dos_monitores(self, x: int, y: int, esperado: bool) -> None:
+        pantallas = [QRect(0, 0, 1920, 1080), QRect(1920, 0, 1920, 1080)]
+        assert window.en_esquina(QPoint(x, y), pantallas) is esperado
 
-        event = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_F1, Qt.NoModifier)
-        window.keyPressEvent(event)
 
-        assert window.clicking is True
+class TestLogging:
+    """El ejecutable no tiene consola: el log debe ir a un archivo."""
 
-        window.stop_clicking()
+    @pytest.fixture(autouse=True)
+    def _restaurar_logger(self, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN202
+        monkeypatch.setattr(config.logger, "handlers", [])
+        yield
+        for handler in config.logger.handlers:
+            handler.close()
 
-    @pytest.mark.skipif(
-        USE_GLOBAL_HOTKEYS,
-        reason="keyPressEvent no procesa hotkeys en Windows (usa signals globales)",
-    )
-    def test_keypress_f2_stops(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
+    def test_sin_consola_escribe_en_archivo(self, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+        monkeypatch.setattr(sys, "stderr", None)
+        config.configurar_logging(tmp_path / "logs")
+        config.logger.error("algo fallo")
+        texto = (tmp_path / "logs" / "autoclicker.log").read_text(encoding="utf-8")
+        assert "algo fallo" in texto
 
-        window.start_clicking()
+    def test_sin_permisos_no_impide_arrancar(self, tmp_path) -> None:  # noqa: ANN001
+        ocupado = tmp_path / "archivo"
+        ocupado.write_text("")
+        config.configurar_logging(ocupado)
+        assert not any(
+            isinstance(h, logging.FileHandler) for h in config.logger.handlers
+        )
 
-        event = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_F2, Qt.NoModifier)
-        window.keyPressEvent(event)
 
-        assert window.clicking is False
-
-    @pytest.mark.skipif(
-        USE_GLOBAL_HOTKEYS,
-        reason="keyPressEvent no procesa hotkeys en Windows (usa signals globales)",
-    )
-    def test_keypress_escape_emergency(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
-
-        window.start_clicking()
-
-        event = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier)
-        window.keyPressEvent(event)
-
-        assert window.clicking is False
-        assert window.status_label.text() == "Emergencia"
-
-    def test_hotkey_signals_connected(self, qtbot) -> None:  # noqa: ANN001
-        """Verifica que las signals de hotkey disparan los metodos."""
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
-
-        window.hotkey_start.emit()
-        assert window.clicking is True
-
-        window.hotkey_stop.emit()
-        assert window.clicking is False
-
-    def test_settings_persistence(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
-
-        window.cps_spin.setValue(15)
-        window._save_settings()
-
-        cps = window._settings.value("cps", type=int)
-        assert cps == 15
-
-    def test_close_event_cleans_up(self, qtbot) -> None:  # noqa: ANN001
-        window = AutoclickerWindow()
-        qtbot.addWidget(window)
-
-        window.start_clicking()
-
-        event = MagicMock()
-        window.closeEvent(event)
-
-        assert window.clicking is False
-        event.accept.assert_called_once()
+def test_sin_pynput_el_error_llega_a_la_ventana(monkeypatch) -> None:  # noqa: ANN001
+    """Sin servidor X pynput falla al importarse: la app debe abrir y avisar."""
+    monkeypatch.setitem(sys.modules, "pynput.mouse", None)
+    with pytest.raises(RuntimeError, match="no permite controlar el mouse"):
+        thread.crear_clic()

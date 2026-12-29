@@ -2,52 +2,70 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
+from collections.abc import Callable
 
-import pyautogui
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QObject, QThread, Signal
 
-# El failsafe de pyautogui detiene todo si el mouse va a la esquina superior
-# izquierda de la pantalla. Se activa en el modulo principal.
-pyautogui.FAILSAFE = True
+logger = logging.getLogger("autoclicker")
+
+
+def crear_clic() -> Callable[[], None]:
+    """Devuelve una funcion que hace un clic izquierdo donde este el mouse.
+
+    pynput se importa aqui y no al cargar el modulo porque en Linux falla si no
+    hay servidor X; asi el error llega a la ventana en vez de impedir que abra.
+    """
+    try:
+        from pynput.mouse import Button, Controller
+    except ImportError as error:
+        raise RuntimeError("El sistema no permite controlar el mouse.") from error
+
+    mouse = Controller()
+    return lambda: mouse.click(Button.left)
 
 
 class ClickThread(QThread):
-    """Ejecuta clics en bucle mientras no se solicite su interrupcion.
+    """Hace clics en bucle hasta que se llama a stop()."""
 
-    Usa requestInterruption() para detenerlo de forma segura desde
-    cualquier hilo, sin necesidad de flags propias.
-    """
-
-    # Senal que emite el contador de clics acumulado
+    # Total de clics hechos desde que arranco el hilo
     clicks_updated = Signal(int)
+    # Mensaje del error que termino el hilo
+    failed = Signal(str)
 
-    # Intervalo entre clics, en segundos. Se calcula como 1 / CPS.
-    interval: float
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.interval = 1.0
+    def __init__(self, interval: float = 1.0, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.interval = interval  # Segundos entre clics (1 / CPS)
+        self.clicks = 0
+        self._parar = threading.Event()
 
     def set_interval(self, interval: float) -> None:
-        """Actualiza el intervalo entre clics."""
+        """Cambia el intervalo. Se aplica a partir del siguiente clic."""
         self.interval = interval
 
-    def run(self) -> None:
-        """Bucle principal del hilo. Hace clic en la posicion actual del mouse
-        y espera el intervalo configurado. Se detiene cuando se llama a
-        requestInterruption()."""
-        clicks = 0
-        while not self.isInterruptionRequested():
-            try:
-                pyautogui.click()
-                clicks += 1
-                self.clicks_updated.emit(clicks)
-                time.sleep(self.interval)
-            except Exception:
-                import logging
+    def stop(self) -> None:
+        """Pide al hilo que termine, interrumpiendo la espera entre clics."""
+        self._parar.set()
 
-                logging.getLogger("autoclicker").exception(
-                    "Error en el hilo de clics"
-                )
-                break
+    def run(self) -> None:
+        """Bucle principal del hilo.
+
+        Cada clic se programa respecto al anterior y no respecto a "ahora", para
+        que lo que tarde el propio clic no reduzca la frecuencia.
+        """
+        try:
+            clic = crear_clic()
+            siguiente = time.perf_counter()
+            while not self._parar.is_set():
+                clic()
+                self.clicks += 1
+                self.clicks_updated.emit(self.clicks)
+                # Si va con retraso sigue desde ahora, sin rafagas para recuperar
+                ahora = time.perf_counter()
+                siguiente = max(siguiente + self.interval, ahora)
+                self._parar.wait(siguiente - ahora)
+        except Exception as error:
+            logger.exception("Error en el hilo de clics")
+            self.failed.emit(str(error) or type(error).__name__)
